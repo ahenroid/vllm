@@ -2282,6 +2282,81 @@ class EngineCoreProc(EngineCore):
             self.vllm_config.scheduler_config.max_num_seqs = int(max_num_seqs)
         return {"ok": True, "previous": previous, "max_num_seqs": max_num_seqs}
 
+    def admin_state(self) -> dict:
+        """Experimental: this core's view for the admin coordinator."""
+        sched = cast(Any, self.scheduler)
+        startup = getattr(self, "_startup_max_num_seqs", None)
+        if startup is None:
+            startup = self._startup_max_num_seqs = int(
+                self.vllm_config.scheduler_config.max_num_seqs
+            )
+        return {
+            "core_rev": getattr(self, "_admin_rev", 0),
+            "max_num_seqs": sched.max_num_running_reqs,
+            "startup_max_num_seqs": startup,
+            "num_blocks": sched.kv_cache_config.num_blocks,
+            "num_running": len(sched.running),
+            "extensible_kv": bool(
+                self.vllm_config.cache_config.enable_extensible_kv_cache
+            ),
+        }
+
+    def admin_set_rev(self, rev: int) -> dict:
+        self._admin_rev = int(rev)
+        return {"core_rev": self._admin_rev}
+
+    def admin_inspect(self, target: str) -> dict:
+        """Experimental: what `module:qualname` is, in the engine-core process."""
+        from live_engine_reconfig import swap_helpers as sh
+
+        try:
+            _, _, obj = sh.resolve(target)
+            return {
+                "ok": True,
+                "kind": sh.classify_object(obj),
+                "compiled_region": False,
+            }
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": repr(e)}
+
+    def admin_code_apply(self, name: str, src: str) -> dict:
+        """Experimental: run a candidate's `apply(core) -> undo` in this process."""
+        import os
+        import time
+
+        from live_engine_reconfig import modfiles
+
+        t0 = time.perf_counter()
+        try:
+            if getattr(self, "_admin_code_undo", None) is not None:
+                raise RuntimeError("a code change is already applied on this core")
+            mod, _ = modfiles.load(name, src, f"core{os.getpid()}")
+            self._admin_code_undo = mod.apply(self)
+            self._admin_code_name = name
+            return {"ok": True, "s": round(time.perf_counter() - t0, 4)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": repr(e)}
+
+    def admin_code_undo(self) -> dict:
+        import sys
+        import time
+
+        t0 = time.perf_counter()
+        try:
+            undo = getattr(self, "_admin_code_undo", None)
+            if undo is not None:
+                undo()
+            self._admin_code_undo = None
+            sys.modules.pop(getattr(self, "_admin_code_name", ""), None)
+            return {"ok": True, "s": round(time.perf_counter() - t0, 4)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": repr(e)}
+
+    def admin_hits(self) -> dict:
+        from live_engine_reconfig import swap_helpers as sh
+
+        return {"ok": True, "hits": dict(sh.HITS)}
+
     def _reject_add_in_shutdown(self, request: Request) -> bool:
         if self.shutdown_state == EngineShutdownState.RUNNING:
             return False

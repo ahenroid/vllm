@@ -412,6 +412,12 @@ vllm/v1/attention/ops/ultraquant/format.py:unused-variable:_UE8M0_MAX_EXP
 vllm/v1/attention/ops/ultraquant/format.py:unused-variable:_UE8M0_MIN_EXP
 vllm/v1/engine/async_llm.py:unused-attribute:AsyncLLM._client_count
 vllm/v1/engine/core.py:unused-method:EngineCore.is_inference_ready
+vllm/v1/engine/core.py:unused-method:EngineCoreProc.admin_code_apply
+vllm/v1/engine/core.py:unused-method:EngineCoreProc.admin_code_undo
+vllm/v1/engine/core.py:unused-method:EngineCoreProc.admin_hits
+vllm/v1/engine/core.py:unused-method:EngineCoreProc.admin_inspect
+vllm/v1/engine/core.py:unused-method:EngineCoreProc.admin_set_rev
+vllm/v1/engine/core.py:unused-method:EngineCoreProc.admin_state
 vllm/v1/engine/core.py:unused-method:EngineCoreProc.kv_info
 vllm/v1/engine/core.py:unused-method:EngineCoreProc.live_resize_kv
 vllm/v1/engine/core.py:unused-method:EngineCoreProc.live_resize_kv_inflight
