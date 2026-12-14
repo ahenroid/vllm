@@ -902,6 +902,53 @@ def graph_allreduce(
 
 
 @ray.remote(num_gpus=1, max_calls=1)
+def graph_allreduce_recapture(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+):
+    """Each capture fills over half of `rank_data`, so the second one only fits
+    if `reset_graph_buffers` dropped the first one's registrations."""
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        ca_comm = cuda_communicator(get_tp_group()).ca_comm
+        assert ca_comm is not None and not ca_comm.disabled
+        # One registration holds 16 pointers.
+        num_all_reduces = ca_comm.rank_data.numel() // (16 * 8) // 2 + 1
+
+        for round_ in range(2):
+            inp = torch.full((1024,), round_ + rank + 1.0, device=device)
+            with graph_capture(device=device) as graph_capture_context:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=graph_capture_context.stream):
+                    for _ in range(num_all_reduces):
+                        out = tensor_model_parallel_all_reduce(inp)
+            graph.replay()
+            expected = sum(round_ + r + 1.0 for r in range(tp_size))
+            torch.testing.assert_close(out, torch.full_like(inp, expected))
+            del graph, out
+            ca_comm.reset_graph_buffers()
+
+        inp = torch.ones(1024, device=device)
+        out = ca_comm.all_reduce(inp, registered=False)
+        torch.testing.assert_close(out, inp * tp_size)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA IPC only")
+def test_custom_allreduce_recapture_after_reset(monkeypatch: pytest.MonkeyPatch):
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Not enough GPUs to run the test.")
+    multi_process_parallel(monkeypatch, 2, 1, graph_allreduce_recapture)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
 def eager_allreduce(
     monkeypatch: pytest.MonkeyPatch,
     tp_size,

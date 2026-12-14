@@ -464,6 +464,11 @@ class ElasticEPScalingExecutor:
 
         gc.collect()
         torch.accelerator.synchronize()
+        # The TP group survives reconfiguration, and so do its custom all-reduce
+        # registrations for the graphs released above.
+        ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
+        if ca_comm is not None:
+            ca_comm.reset_graph_buffers()
         torch.accelerator.empty_cache()
         self._switch_to_fresh_graph_pool()
 
