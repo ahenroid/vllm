@@ -2097,6 +2097,191 @@ class EngineCoreProc(EngineCore):
                 "Unrecognized input request type encountered: %s", request_type
             )
 
+    def kv_info(self) -> dict:
+        cfg = cast(Any, self.scheduler).kv_cache_config
+        block_size, _ = resolve_kv_cache_block_sizes(cfg, self.vllm_config)
+        return {
+            "num_blocks": cfg.num_blocks,
+            "block_size": block_size,
+            "extensible": bool(
+                self.vllm_config.cache_config.enable_extensible_kv_cache
+            ),
+        }
+
+    def live_resize_kv(self, num_blocks: int) -> dict:
+        """Experimental: commit a new size for an extensible KV cache on an idle
+        engine and rebuild the scheduler for it. CUDA graphs stay as captured,
+        since the cache keeps its addresses."""
+        import copy as _copy
+
+        t0 = time.perf_counter()
+        if not self.vllm_config.cache_config.enable_extensible_kv_cache:
+            return {"ok": False, "error": "needs the extensible KV cache"}
+        if self.scheduler.has_requests():
+            return {"ok": False, "error": "engine busy, drain first"}
+        old = cast(Any, self.scheduler)
+        previous = old.kv_cache_config.num_blocks
+        try:
+            self.model_executor.extend_kv_cache(int(num_blocks))
+        except Exception as e:
+            self.model_executor.extend_kv_cache(previous)
+            return {"ok": False, "error": repr(e), "restored": previous}
+        t1 = time.perf_counter()
+        kv_cache_config = _copy.copy(old.kv_cache_config)
+        kv_cache_config.num_blocks = int(num_blocks)
+        self.vllm_config.cache_config.num_gpu_blocks = int(num_blocks)
+        block_size, hash_block_size = resolve_kv_cache_block_sizes(
+            kv_cache_config, self.vllm_config
+        )
+        replacement = type(old)(
+            vllm_config=self.vllm_config,
+            kv_cache_config=kv_cache_config,
+            structured_output_manager=self.structured_output_manager,
+            include_finished_set=old.finished_req_ids_dict is not None,
+            collect_stats=self.collect_stats,
+            block_size=block_size,
+            hash_block_size=hash_block_size,
+        )
+        try:
+            old.shutdown()
+        except Exception:
+            logger.exception("live_resize_kv: shutting down the old scheduler failed")
+        self.scheduler = replacement
+        t2 = time.perf_counter()
+        info = {
+            "ok": True,
+            "previous_blocks": previous,
+            "num_blocks": int(num_blocks),
+            "block_size": block_size,
+            "commit_s": round(t1 - t0, 3),
+            "scheduler_s": round(t2 - t1, 3),
+            "total_s": round(t2 - t0, 3),
+        }
+        logger.info("live_resize_kv %s", info)
+        return info
+
+    def live_resize_kv_inflight(self, num_blocks: int) -> dict:
+        """Experimental: resize the extensible KV cache with requests present.
+
+        Stops scheduling, lets any in-flight batch finish, preempts every running
+        request (their KV is dropped and recomputed from prompt plus tokens so far),
+        commits the new size, rebuilds the scheduler and re-queues every
+        unfinished request on it in arrival order.
+        """
+        import copy as _copy
+
+        t0 = time.perf_counter()
+        if not self.vllm_config.cache_config.enable_extensible_kv_cache:
+            return {"ok": False, "error": "needs the extensible KV cache"}
+        old = cast(Any, self.scheduler)
+        previous = old.kv_cache_config.num_blocks
+        old.set_pause_state(PauseState.PAUSED_ALL)
+        try:
+            while self.batch_queue:
+                outputs, executed = self.step_fn()
+                # Deliver what the drained steps produced; dropping it loses a token
+                # per running request.
+                out_q: Any = getattr(self, "output_queue", None)
+                if out_q is not None and outputs:
+                    for output in outputs.items():
+                        out_q.put_nowait(output)
+                self.post_step(executed)
+                if not executed:
+                    time.sleep(0.001)
+            t_drain = time.perf_counter()
+            n_running, n_waiting = len(old.running), len(old.waiting)
+            # The batch queue is empty, so no output is in flight and the dropped-output
+            # mode of reset_prefix_cache would only lose the last delivered token.
+            now = time.monotonic()
+            while old.running:
+                old._preempt_request(old.running.pop(), now, drop_stale_output=False)
+            reqs = sorted(old.requests.values(), key=lambda r: r.arrival_time)
+            try:
+                self.model_executor.extend_kv_cache(int(num_blocks))
+            except Exception as e:
+                self.model_executor.extend_kv_cache(previous)
+                old.set_pause_state(PauseState.UNPAUSED)
+                return {"ok": False, "error": repr(e), "restored": previous}
+            t_commit = time.perf_counter()
+            kv_cache_config = _copy.copy(old.kv_cache_config)
+            kv_cache_config.num_blocks = int(num_blocks)
+            self.vllm_config.cache_config.num_gpu_blocks = int(num_blocks)
+            block_size, hash_block_size = resolve_kv_cache_block_sizes(
+                kv_cache_config, self.vllm_config
+            )
+            replacement = type(old)(
+                vllm_config=self.vllm_config,
+                kv_cache_config=kv_cache_config,
+                structured_output_manager=self.structured_output_manager,
+                include_finished_set=old.finished_req_ids_dict is not None,
+                collect_stats=self.collect_stats,
+                block_size=block_size,
+                hash_block_size=hash_block_size,
+            )
+            # The workers still hold per-request state for everything that was running
+            # or finished; the old scheduler would have released it in its next
+            # SchedulerOutput. Without this the worker runs out of request slots.
+            replacement.reset_preempted_req_ids |= old.reset_preempted_req_ids
+            replacement.finished_req_ids |= old.finished_req_ids
+            for r in reqs:
+                replacement.add_request(r)
+            self.scheduler = replacement
+            old.shutdown()
+        except Exception as e:
+            logger.exception("live_resize_kv_inflight failed")
+            return {"ok": False, "error": repr(e), "fatal": True}
+        t1 = time.perf_counter()
+        info = {
+            "ok": True,
+            "previous_blocks": previous,
+            "num_blocks": int(num_blocks),
+            "requests_running": n_running,
+            "requests_waiting": n_waiting,
+            "requeued": len(reqs),
+            "drain_s": round(t_drain - t0, 3),
+            "commit_s": round(t_commit - t_drain, 3),
+            "total_s": round(t1 - t0, 3),
+        }
+        logger.info("live_resize_kv_inflight %s", info)
+        return info
+
+    def set_scheduler_limits(self, max_num_seqs: int | None = None) -> dict:
+        """Experimental: change the scheduler's admission limit in place on this
+        engine core. Refuses a value above the one the worker sized its per-request
+        state for at startup (raising it past that crashed the engine)."""
+        sched = cast(Any, self.scheduler)
+        startup = getattr(self, "_startup_max_num_seqs", None)
+        if startup is None:
+            startup = self._startup_max_num_seqs = int(
+                self.vllm_config.scheduler_config.max_num_seqs
+            )
+        previous = {
+            "max_num_running_reqs": sched.max_num_running_reqs,
+            "max_num_active_reqs": sched.max_num_active_reqs,
+            "config_max_num_seqs": self.vllm_config.scheduler_config.max_num_seqs,
+        }
+        if max_num_seqs is not None and int(max_num_seqs) > startup:
+            return {
+                "ok": False,
+                "error": f"max_num_seqs {max_num_seqs} exceeds startup "
+                f"sizing {startup}",
+                "previous": previous,
+            }
+        if max_num_seqs is not None and len(sched.running) > int(max_num_seqs):
+            # schedule() asserts len(running) <= max_num_running_reqs; lowering the
+            # limit under a larger running batch killed the engine.
+            return {
+                "ok": False,
+                "error": f"{len(sched.running)} requests running, above {max_num_seqs}",
+                "running": len(sched.running),
+                "previous": previous,
+            }
+        if max_num_seqs is not None:
+            sched.max_num_running_reqs = int(max_num_seqs)
+            sched.max_num_active_reqs = int(max_num_seqs)
+            self.vllm_config.scheduler_config.max_num_seqs = int(max_num_seqs)
+        return {"ok": True, "previous": previous, "max_num_seqs": max_num_seqs}
+
     def _reject_add_in_shutdown(self, request: Request) -> bool:
         if self.shutdown_state == EngineShutdownState.RUNNING:
             return False
